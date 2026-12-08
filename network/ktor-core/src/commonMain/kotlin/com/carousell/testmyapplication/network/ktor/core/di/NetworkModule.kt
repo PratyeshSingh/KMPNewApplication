@@ -12,6 +12,7 @@ import com.foundation.preferences.di.PreferencesModule
 import dev.skymansandy.wiretap.domain.model.config.http.LogRetention
 import dev.skymansandy.wiretap.plugin.http.WiretapKtorHttpPlugin
 import io.ktor.client.HttpClient
+import io.ktor.client.call.body
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.network.sockets.SocketTimeoutException
 import io.ktor.client.plugins.HttpRequestRetry
@@ -20,18 +21,27 @@ import io.ktor.client.plugins.auth.Auth
 import io.ktor.client.plugins.auth.providers.BearerTokens
 import io.ktor.client.plugins.auth.providers.bearer
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logging
 import io.ktor.client.request.HttpRequestPipeline
 import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import io.ktor.http.encodedPath
+import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.modules.SerializersModule
 import org.koin.core.annotation.ComponentScan
 import org.koin.core.annotation.Module
+import org.koin.core.annotation.Named
 import org.koin.core.annotation.Single
 import kotlin.time.Instant
 
@@ -39,9 +49,43 @@ import kotlin.time.Instant
 private val tokenRefreshMutex = Mutex()
 private const val REQ_TIMEOUT = 60000L
 
+private fun createRefreshHttpClient(): HttpClient {
+    return HttpClient {
+        engine {
+            followRedirects = true
+        }
+        install(ContentNegotiation) {
+            json(
+                Json {
+                    ignoreUnknownKeys = true
+                    coerceInputValues = true
+                }
+            )
+        }
+        install(HttpTimeout) {
+            requestTimeoutMillis = REQ_TIMEOUT
+            connectTimeoutMillis = REQ_TIMEOUT
+            socketTimeoutMillis = REQ_TIMEOUT
+        }
+        install(Logging) {
+            level = LogLevel.ALL
+            logger = object : io.ktor.client.plugins.logging.Logger {
+                override fun log(message: String) {
+                    logMessage("[RefreshClient] $message")
+                }
+            }
+        }
+        defaultRequest {
+            url("https://your-api-domain.com/")
+            contentType(ContentType.Application.Json)
+        }
+    }
+}
+
 private fun createHttpClient(
     headerProvider: HeaderProvider,
     appDataStore: AppDataStore,
+    refreshClient: HttpClient,
 ): HttpClient {
     val json =
         Json {
@@ -55,7 +99,7 @@ private fun createHttpClient(
                 }
         }
 
-    return HttpClient {
+    val mainClient = HttpClient {
         install(WiretapKtorHttpPlugin) {
             enabled = true // default
             shouldLog = { url, method -> true } // default: log everything
@@ -113,27 +157,61 @@ private fun createHttpClient(
             bearer {
                 loadTokens {
                     // Normally loaded from Multiplatform Settings / DataStore
-                    BearerTokens(
-                        accessToken = appDataStore.getData(AppDataStore.ACCESS_TOKEN) ?: "",
-                        refreshToken = appDataStore.getData(AppDataStore.REFRESH_TOKEN),
-                    )
+                    val accessToken = appDataStore.getData(AppDataStore.ACCESS_TOKEN) ?: ""
+                    val refreshToken = appDataStore.getData(AppDataStore.REFRESH_TOKEN)
+                    if (accessToken.isNotEmpty()) {
+                        BearerTokens(accessToken = accessToken, refreshToken = refreshToken)
+                    } else {
+                        null
+                    }
                 }
 
                 refreshTokens {
                     tokenRefreshMutex.withLock {
+                        // 1. Double-Check Lock: Avoid redundant refresh calls if another thread already refreshed
+                        val currentSavedAccessToken = appDataStore.getData(AppDataStore.ACCESS_TOKEN)
+                        val currentSavedRefreshToken = appDataStore.getData(AppDataStore.REFRESH_TOKEN)
+
+                        val previousAccessToken = oldTokens?.accessToken
+                        if (!currentSavedAccessToken.isNullOrEmpty() && currentSavedAccessToken != previousAccessToken) {
+                            logMessage("Token already refreshed by a concurrent request. Reusing new tokens.")
+                            return@withLock BearerTokens(
+                                accessToken = currentSavedAccessToken,
+                                refreshToken = currentSavedRefreshToken
+                            )
+                        }
+
                         logMessage("Authenticating token refresh process...")
                         try {
-                            // Execute a manual, isolated authentication refresh call here.
-                            // Do NOT use this same client to hit the refresh endpoint directly
-                            // unless bypass rules are configured, to avoid infinite 401 loops.
+                            // Hit refresh endpoint
+                            // NOTE: markAsRefreshTokenRequest() tells Ktor's Auth plugin NOT to intercept this request
+                            val response = refreshClient.post("auth/refresh") {
+                                setBody(RefreshTokenRequest(refreshToken = currentSavedRefreshToken))
+                                markAsRefreshTokenRequest() // Prevents infinite 401 loops on refresh API
+                            }
 
-                            appDataStore.updateData(AppDataStore.ACCESS_TOKEN, "Test_1234")
-                            appDataStore.updateData(AppDataStore.REFRESH_TOKEN, "Refresh_1234")
+                            if (response.status.isSuccess()) {
+                                val tokenResponse = response.body<RefreshTokenResponse>()
+                                val newAccessToken = tokenResponse.accessToken
+                                val newRefreshToken = tokenResponse.refreshToken ?: currentSavedRefreshToken
 
-                            BearerTokens(
-                                appDataStore.getData(AppDataStore.ACCESS_TOKEN) ?: "",
-                                appDataStore.getData(AppDataStore.REFRESH_TOKEN),
-                            )
+                                // Persist updated tokens
+                                appDataStore.updateData(AppDataStore.ACCESS_TOKEN, newAccessToken)
+                                if (newRefreshToken != null) {
+                                    appDataStore.updateData(AppDataStore.REFRESH_TOKEN, newRefreshToken)
+                                }
+
+                                BearerTokens(
+                                    accessToken = newAccessToken,
+                                    refreshToken = newRefreshToken
+                                )
+                            } else {
+                                logMessage("Auth token refresh failed with status: ${response.status}")
+                                // Refresh token itself is expired/invalid -> Clear stored credentials to force re-login
+                                appDataStore.updateData(AppDataStore.ACCESS_TOKEN, "")
+                                appDataStore.updateData(AppDataStore.REFRESH_TOKEN, "")
+                                null
+                            }
                         } catch (e: Exception) {
                             logMessage("Critical auth token refresh failed: ${e.message}")
                             // Triggers application logout broadcast, resets storage here
@@ -142,14 +220,24 @@ private fun createHttpClient(
                     }
                 }
 
-                // Exclude authorization header if requesting external CDNs
+                // 4. PREVENTING AUTH HEADERS ON UNPROTECTED / PUBLIC ENDPOINTS
                 sendWithoutRequest { request ->
-                    request.url.host.contains("your-api-domain.com")
+                    val path = request.url.encodedPath
+                    val host = request.url.host
+
+                    // Exclude external CDNs, third-party domains, and public endpoints (e.g. login, register, refresh)
+                    val isOurDomain = host.contains("your-api-domain.com")
+                    val isPublicEndpoint = path.contains("/auth/login") ||
+                            path.contains("/auth/register") ||
+                            path.contains("/auth/refresh")
+
+                    // Only send Authorization header proactively if targeting our domain AND it's a protected endpoint
+                    isOurDomain && !isPublicEndpoint
                 }
             }
         }
 
-        // 4. DEVELOPMENT LOGGING (Helps diagnose network payloads)
+        // 5. DEVELOPMENT LOGGING (Helps diagnose network payloads)
         install(Logging) {
             level = LogLevel.ALL
             logger =
@@ -160,7 +248,25 @@ private fun createHttpClient(
                 }
         }
     }
+
+    // Automatically close refreshClient when mainClient is closed (e.g., in unit/integration tests)
+    mainClient.coroutineContext[Job]?.invokeOnCompletion {
+        refreshClient.close()
+    }
+
+    return mainClient
 }
+
+@Serializable
+data class RefreshTokenRequest(
+    val refreshToken: String?
+)
+
+@Serializable
+data class RefreshTokenResponse(
+    val accessToken: String,
+    val refreshToken: String? = null
+)
 
 @Module(includes = [PreferencesModule::class])
 @ComponentScan("com.carousell.testmyapplication.network.ktor.core")
@@ -169,8 +275,13 @@ class NetworkModule {
     fun headerProvider(appDataStore: AppDataStore): HeaderProvider = DefaultHeaderProvider(appDataStore)
 
     @Single
+    @Named("RefreshClient")
+    fun refreshHttpClient(): HttpClient = createRefreshHttpClient()
+
+    @Single
     fun httpClient(
         headerProvider: HeaderProvider,
         appDataStore: AppDataStore,
-    ): HttpClient = createHttpClient(headerProvider, appDataStore)
+        @Named("RefreshClient") refreshClient: HttpClient,
+    ): HttpClient = createHttpClient(headerProvider, appDataStore, refreshClient)
 }
